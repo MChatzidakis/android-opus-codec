@@ -8,3 +8,6 @@
 *.cxx
 app/.cxx/*
 .externalNativeBuild
+# Dependency sources fetched at configure time (libopus, libopusenc).
+# See opus/src/main/cpp/CMakeLists.txt -- never commit these.
+.deps/
