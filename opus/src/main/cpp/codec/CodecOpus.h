@@ -9,31 +9,40 @@
 #include <vector>
 #include <opus.h>
 
-class CodecOpus {
+class CodecOpusEncoder {
 
 private:
     const char *TAG = "CodecOpus";
-    OpusEncoder* encoder;
-    OpusDecoder* decoder;
-
-    int decoderNumChannels = -1;
-
-    int checkForNull(const char *methodName, bool isEncoder);
+    OpusEncoder *encoder = nullptr;
 
 public:
-    int encoderInit(int sampleRate, int numChannels, int application);
-    int encoderSetBitrate(int bitrate);
-    int encoderSetComplexity(int complexity);
+    /** Returns 0 on success, or a negative opus error code. */
+    int init(int sampleRate, int numChannels, int application);
+
+    int setBitrate(int bitrate);
+    int setComplexity(int complexity);
+
     std::vector<uint8_t> encode(uint8_t *bytes, int frameSize);
     std::vector<short> encode(short *shorts, int length, int frameSize);
-    void encoderRelease();
 
-    int decoderInit(int sampleRate, int numChannels);
+    ~CodecOpusEncoder();
+};
+
+class CodecOpusDecoder {
+
+private:
+    const char *TAG = "CodecOpus";
+    OpusDecoder *decoder = nullptr;
+    int numChannels = 0;
+
+public:
+    /** Returns 0 on success, or a negative opus error code. */
+    int init(int sampleRate, int numChannels);
+
     std::vector<uint8_t> decode(uint8_t *bytes, int length, int frameSize, int fec);
     std::vector<short> decode(short *shorts, int length, int frameSize, int fec);
-    void decoderRelease();
 
-    ~CodecOpus();
+    ~CodecOpusDecoder();
 };
 
 #endif //OPUS_CODECOPUS_H

@@ -1,56 +1,109 @@
-# For more information about using CMake with Android Studio, read the
-# documentation: https://d.android.com/studio/projects/add-native-code.html
+# Builds the JNI wrapper (libeasyopus.so) together with libopus, from pinned
+# upstream source.
+#
+# Nothing here is prebuilt: `./gradlew :opus:assemble` produces both .so from
+# source for every ABI. The first configure needs network access to clone the
+# pinned libopus repository.
+#
+# libopusenc is deliberately NOT built -- this wrapper produces raw Opus packets
+# and never used it. See "libopusenc" in the README for the consequences and for
+# the recipe to add it back.
+#
+# All shared objects are linked 16 KB page-size aligned -- see the
+# CMAKE_SHARED_LINKER_FLAGS block below, which must stay above the subprojects.
 
-# Sets the minimum version of CMake required to build the native library.
+cmake_minimum_required(VERSION 3.16)   # required by opus 1.6.x
 
-cmake_minimum_required(VERSION 3.4.1)
+project(easyopus C CXX)
 
-# Creates and names a library, sets it as either STATIC
-# or SHARED, and provides the relative paths to its source code.
-# You can define multiple libraries, and CMake builds them for you.
-# Gradle automatically packages shared libraries with your APK.
+# ---------------------------------------------------------------------------
+# Pinned dependency versions
+# ---------------------------------------------------------------------------
 
-add_library( # Sets the name of the library.
-             easyopus
+set(OPUS_GIT_TAG "v1.6.1" CACHE STRING "libopus version to build")
 
-             # Sets the library as a shared library.
-             SHARED
+# ---------------------------------------------------------------------------
+# 16 KB page size support
+# ---------------------------------------------------------------------------
+# Google Play requires 16 KB page size support for apps targeting API 35+ on
+# 64-bit devices. NDK r28+ links 16 KB-aligned by default; r27 and older need
+# these flags explicitly. We set them unconditionally so the requirement is
+# stated by this build rather than inherited from whichever NDK is installed.
+#
+# This MUST be set before the subprojects below are added: libopus comes from
+# FetchContent and we cannot edit its CMakeLists.txt, so target_link_options()
+# on easyopus alone would leave libopus.so unaligned. Mutating
+# CMAKE_SHARED_LINKER_FLAGS here covers every shared object in one place.
+#
+# libopus makes no memory-page assumptions (no mmap, getpagesize,
+# sysconf(_SC_PAGESIZE) or PAGE_SIZE), so alignment is the only thing needed --
+# no source changes.
+string(APPEND CMAKE_SHARED_LINKER_FLAGS
+       " -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384")
 
-             # Provides a relative path to your source file(s).
-             codec/CodecOpus.cpp
-             utils/SamplesConverter.cpp
-             easyopus.cpp)
+# ---------------------------------------------------------------------------
+# Dependency sources
+# ---------------------------------------------------------------------------
 
-include_directories(${PROJECT_SOURCE_DIR}/include)
+include(FetchContent)
 
-#add other prebuilt libraries
-add_library(opus SHARED IMPORTED)
-add_library(opusenc SHARED IMPORTED)
+# Gradle configures each ABI in its own build directory. Point FetchContent at
+# a shared location so the clone is done once for all four ABIs instead of once
+# per ABI. Override OPUS_DEPS_DIR to relocate, or set
+# FETCHCONTENT_SOURCE_DIR_OPUS to build against a local checkout with no network
+# access at all.
+get_filename_component(_default_deps_dir
+                       "${CMAKE_CURRENT_SOURCE_DIR}/../../../.deps" ABSOLUTE)
+set(OPUS_DEPS_DIR "${_default_deps_dir}"
+    CACHE PATH "Shared download/build cache for fetched dependencies")
+set(FETCHCONTENT_BASE_DIR "${OPUS_DEPS_DIR}")
 
-set_target_properties(opus PROPERTIES IMPORTED_LOCATION ${PROJECT_SOURCE_DIR}/lib/${ANDROID_ABI}/libopus.so)
-set_target_properties(opusenc PROPERTIES IMPORTED_LOCATION ${PROJECT_SOURCE_DIR}/lib/${ANDROID_ABI}/libopusenc.so)
+# libopus build options. These must be set before FetchContent_MakeAvailable.
+#
+# OPUS_DRED and OPUS_OSCE (the 1.5/1.6 machine-learning features) are left OFF:
+# they are opt-in upstream, and keeping them off means the build needs no
+# downloaded DNN model blobs.
+#
+# OPUS_FIXED_POINT is left OFF, i.e. this is a float build. NOTE: this differs
+# from the .so that used to be committed here, which was built with
+# -DFIXED_POINT=1 and reported itself as "libopus unknown-fixed". Float is the
+# upstream default and is fine on every device at minSdk 21.
+set(OPUS_BUILD_SHARED_LIBRARY        ON  CACHE BOOL "" FORCE)
+set(OPUS_BUILD_PROGRAMS              OFF CACHE BOOL "" FORCE)
+set(OPUS_BUILD_TESTING               OFF CACHE BOOL "" FORCE)
+set(OPUS_INSTALL_PKG_CONFIG_MODULE   OFF CACHE BOOL "" FORCE)
+set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
+set(OPUS_FIXED_POINT                 OFF CACHE BOOL "" FORCE)
+set(OPUS_ENABLE_FLOAT_API            ON  CACHE BOOL "" FORCE)
+set(OPUS_DRED                        OFF CACHE BOOL "" FORCE)
+set(OPUS_OSCE                        OFF CACHE BOOL "" FORCE)
 
-# Searches for a specified prebuilt library and stores the path as a
-# variable. Because CMake includes system libraries in the search path by
-# default, you only need to specify the name of the public NDK library
-# you want to add. CMake verifies that the library exists before
-# completing its build.
+# PATCH_COMMAND works around an upstream bug that breaks ARM builds when the DNN
+# features are disabled -- see the patch script for the full explanation.
+FetchContent_Declare(
+        opus
+        GIT_REPOSITORY https://github.com/xiph/opus.git
+        GIT_TAG        ${OPUS_GIT_TAG}
+        GIT_SHALLOW    TRUE
+        PATCH_COMMAND  ${CMAKE_COMMAND}
+                       -DOPUS_SRC=<SOURCE_DIR>
+                       -P "${CMAKE_CURRENT_LIST_DIR}/third_party/patches/opus-arm-dnn-rtcd-guard.cmake")
 
-find_library( # Sets the name of the path variable.
-              log-lib
+FetchContent_MakeAvailable(opus)
 
-              # Specifies the name of the NDK library that
-              # you want CMake to locate.
-              log )
+# ---------------------------------------------------------------------------
+# JNI wrapper
+# ---------------------------------------------------------------------------
 
-# Specifies libraries CMake should link to your target library. You
-# can link multiple libraries, such as libraries you define in this
-# build script, prebuilt third-party libraries, or system libraries.
+add_library(easyopus SHARED
+            codec/CodecOpus.cpp
+            utils/SamplesConverter.cpp
+            easyopus.cpp)
 
-target_link_libraries( # Specifies the target library.
-                       easyopus
-                       opus
-                       opusenc
-                       # Links the target library to the log library
-                       # included in the NDK.
-                       ${log-lib} )
+find_library(log-lib log)
+
+# opus.h comes from the opus target's interface include directories -- no headers
+# are vendored here.
+target_link_libraries(easyopus
+                      opus
+                      ${log-lib})

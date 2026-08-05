@@ -4,12 +4,15 @@ apply plugin: 'kotlin-android-extensions'
 
 android {
 
-    ndkVersion '22.0.7026061'
+    // NDK r27 is the first release that builds opus 1.6.x cleanly. Note that
+    // r27 does NOT link 16 KB-aligned by default (r28+ does) -- the alignment
+    // here comes from the explicit linker flags in src/main/cpp/CMakeLists.txt.
+    ndkVersion '27.1.12297006'
 
     compileSdkVersion 30
 
     defaultConfig {
-        minSdkVersion 18
+        minSdkVersion 21
         targetSdkVersion 30
         versionCode 1
         versionName "1.0"
@@ -35,7 +38,7 @@ android {
     externalNativeBuild {
         cmake {
             path "src/main/cpp/CMakeLists.txt"
-            version "3.18.1"
+            version "3.22.1"   // opus 1.6.x needs >= 3.16
         }
     }
 }

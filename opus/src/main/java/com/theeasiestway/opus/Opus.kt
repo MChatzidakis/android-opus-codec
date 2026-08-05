@@ -15,60 +15,92 @@ class Opus {
 
         init {
             try { System.loadLibrary("easyopus") }
-            catch (e: Exception) { Log.e(TAG, "Couldn't load opus library: $e") }
+            catch (e: Throwable) { Log.e(TAG, "Couldn't load opus library: $e") }
         }
     }
+
+    // Native CodecOpusEncoder / CodecOpusDecoder pointers owned by this instance.
+    // 0 means "not initialised". Volatile so that initialising on one thread and using
+    // on another is safe; concurrent use of the same instance still is not.
+    @Volatile
+    private var encoderHandle: Long = 0L
+
+    @Volatile
+    private var decoderHandle: Long = 0L
 
     //
     // Encoder
     //
 
     fun encoderInit(sampleRate: Constants.SampleRate, channels: Constants.Channels, application: Constants.Application): Int {
-        return encoderInit(sampleRate.v, channels.v, application.v)
+        encoderRelease()
+        // Test against 0, never by sign: on arm64 a valid tagged heap pointer is negative
+        // when read as a signed Long. The native layer logs the opus error on failure.
+        val handle = nativeEncoderCreate(sampleRate.v, channels.v, application.v)
+        if (handle == 0L) return -1
+        encoderHandle = handle
+        return 0
     }
-    private external fun encoderInit(sampleRate: Int, numChannels: Int, application: Int): Int
+    private external fun nativeEncoderCreate(sampleRate: Int, numChannels: Int, application: Int): Long
 
     fun encoderSetBitrate(bitrate: Constants.Bitrate): Int {
-        return encoderSetBitrate(bitrate.v)
+        return nativeEncoderSetBitrate(encoderHandle, bitrate.v)
     }
-    private external fun encoderSetBitrate(bitrate: Int): Int
+    private external fun nativeEncoderSetBitrate(handle: Long, bitrate: Int): Int
 
     fun encoderSetComplexity(complexity: Constants.Complexity): Int {
-        return encoderSetComplexity(complexity.v)
+        return nativeEncoderSetComplexity(encoderHandle, complexity.v)
     }
-    private external fun encoderSetComplexity(complexity: Int): Int
+    private external fun nativeEncoderSetComplexity(handle: Long, complexity: Int): Int
 
     fun encode(bytes: ByteArray, frameSize: Constants.FrameSize): ByteArray? {
-        return encode(bytes, frameSize.v)
+        return nativeEncodeBytes(encoderHandle, bytes, frameSize.v)
     }
-    private external fun encode(bytes: ByteArray, frameSize: Int): ByteArray?
+    private external fun nativeEncodeBytes(handle: Long, bytes: ByteArray, frameSize: Int): ByteArray?
 
     fun encode(shorts: ShortArray, frameSize: Constants.FrameSize): ShortArray? {
-        return encode(shorts, frameSize.v)
+        return nativeEncodeShorts(encoderHandle, shorts, frameSize.v)
     }
-    private external fun encode(shorts: ShortArray, frameSize: Int): ShortArray?
-    external fun encoderRelease()
+    private external fun nativeEncodeShorts(handle: Long, shorts: ShortArray, frameSize: Int): ShortArray?
+
+    fun encoderRelease() {
+        val handle = encoderHandle
+        encoderHandle = 0L
+        if (handle != 0L) nativeEncoderDestroy(handle)
+    }
+    private external fun nativeEncoderDestroy(handle: Long)
 
     //
     // Decoder
     //
 
     fun decoderInit(sampleRate: Constants.SampleRate, channels: Constants.Channels): Int {
-        return decoderInit(sampleRate.v, channels.v)
+        decoderRelease()
+        // Test against 0, never by sign: on arm64 a valid tagged heap pointer is negative
+        // when read as a signed Long. The native layer logs the opus error on failure.
+        val handle = nativeDecoderCreate(sampleRate.v, channels.v)
+        if (handle == 0L) return -1
+        decoderHandle = handle
+        return 0
     }
-    private external fun decoderInit(sampleRate: Int, numChannels: Int): Int
+    private external fun nativeDecoderCreate(sampleRate: Int, numChannels: Int): Long
 
     fun decode(bytes: ByteArray, frameSize: Constants.FrameSize, fec: Int = 0): ByteArray? {
-        return decode(bytes, frameSize.v, fec)
+        return nativeDecodeBytes(decoderHandle, bytes, frameSize.v, fec)
     }
-    private external fun decode(bytes: ByteArray, frameSize: Int, fec: Int): ByteArray?
+    private external fun nativeDecodeBytes(handle: Long, bytes: ByteArray, frameSize: Int, fec: Int): ByteArray?
 
     fun decode(shorts: ShortArray, frameSize: Constants.FrameSize, fec: Int = 0): ShortArray? {
-        return decode(shorts, frameSize.v, fec)
+        return nativeDecodeShorts(decoderHandle, shorts, frameSize.v, fec)
     }
+    private external fun nativeDecodeShorts(handle: Long, shorts: ShortArray, frameSize: Int, fec: Int): ShortArray?
 
-    private external fun decode(shorts: ShortArray, frameSize: Int, fec: Int): ShortArray?
-    external fun decoderRelease()
+    fun decoderRelease() {
+        val handle = decoderHandle
+        decoderHandle = 0L
+        if (handle != 0L) nativeDecoderDestroy(handle)
+    }
+    private external fun nativeDecoderDestroy(handle: Long)
 
     //
     // Utils

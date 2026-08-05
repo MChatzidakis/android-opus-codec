@@ -8,15 +8,21 @@ android {
 
     defaultConfig {
         applicationId "com.theeasiestway.opus"
-        minSdkVersion 18
+        minSdkVersion 21
         targetSdkVersion 30
         versionCode 1
         versionName "1.0"
+    }
 
-        externalNativeBuild {
-            cmake {
-                cppFlags ""
-            }
+    // The .so files in the opus library are linked 16 KB page-size aligned, but
+    // this project is on AGP 4.2: correct 16 KB zipalign of *uncompressed*
+    // native libraries in the APK needs AGP 8.5.1+. Packaging them compressed
+    // sidesteps that, so the sample app installs and runs on a 16 KB device.
+    // Apps consuming the AAR on AGP 8.5.1+ should drop this and keep the
+    // libraries uncompressed instead.
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging true
         }
     }
 
