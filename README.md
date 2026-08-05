@@ -1,93 +1,170 @@
 # android-opus-codec
-Android wrapper around [libopus 1.6.1](https://opus-codec.org/release/stable/2025/12/15/libopus-1_6.html) written on C++ and Kotlin.
 
-libopus is **built from pinned upstream source** as part of the Gradle build — no binaries are checked into this repository. The shipped `.so` files are **16 KB page-size aligned**, as required by Google Play for apps targeting Android 15 (API 35) and above on 64-bit devices.
+Android wrapper around [libopus 1.6.1](https://opus-codec.org/release/stable/2025/12/15/libopus-1_6.html), written in C++ and Kotlin.
+
+libopus is **built from pinned upstream source** as part of the Gradle build — no binaries are checked into this repository. The shipped `.so` files are **16 KB page-size aligned**, as Google Play requires for apps targeting Android 15 (API 35) and above on 64-bit devices.
 
 This library produces **raw Opus packets**; it does not write `.opus`/`.ogg` files. See [libopusenc](#libopusenc) if you need container output.
 
-## Supported features:
-1. Encoding PCM audio into Opus.
-2. Decoding Opus audio into PCM.
-3. Sample rate of input audio from 8000Hz to 48000Hz.
-4. Different frame sizes.
-5. Mono or stereo input audio.
-6. Input in bytes or shorts.
-7. Output in bytes or shorts.
-8. Convert from bytes to shorts and vice versa.
-9. Bitrate setting.
-10. Complexity setting.
+## Supported features
 
-## Supported ABIs:
-armeabi-v7a, arm64-v8a, x86, x86_64
+1. Encoding PCM audio into Opus, and decoding Opus back into PCM
+2. Sample rates of 8000, 12000, 16000, 24000 and 48000 Hz
+3. Mono or stereo
+4. All Opus frame sizes, plus `FrameSize._custom(n)`
+5. Input and output as either bytes or shorts, with helpers to convert between them
+6. Bitrate and complexity settings
+7. In-band FEC / packet-loss concealment on decode
+8. Independent per-instance encoders and decoders — see [Instances and thread safety](#instances-and-thread-safety)
+
+## Requirements
+
+| | |
+|---|---|
+| minSdk | 21 |
+| ABIs | armeabi-v7a, arm64-v8a, x86, x86_64 |
+| NDK | r27.1 (`27.1.12297006`) |
+| CMake | 3.22.1 (libopus 1.6.x needs ≥ 3.16) |
+| AGP / Gradle | 4.2.2 / 6.7.1 |
+| JDK | **11** — Gradle 6.7.1 does not run on Java 17 |
+
+Building also needs network access on the first configure, to clone libopus.
+
+## Instances and thread safety
+
+Each `Opus` object owns its **own** native encoder and decoder, so instances are fully independent — one stream's state never leaks into another. The encoder and decoder are independent of each other as well, so initialise only the one you need.
+
+An Opus encoder/decoder carries per-stream state (prediction, PLC, resampler), which means:
+
+- **one instance per audio stream** — never share one instance between concurrent streams, or their audio will interleave into each other
+- **do not call the same operation concurrently on one instance** — two threads calling `encode` on the same instance (or two calling `decode`) will corrupt that codec's state. Confine each stream to one thread, or serialise access yourself.
+- **decode packets in arrival order** — a lock gives mutual exclusion, not ordering
+
+Encoding and decoding on the *same* instance from two different threads **is** safe: they use separate native codecs and share no state. Only same-operation concurrency is a problem.
+
+> Versions before this one kept a single process-wide codec in the native layer, so every `Opus` object shared one encoder and one decoder no matter how many you created. If you worked around that with a pool or a lock, you no longer need to.
 
 ## How to use
 
-#### Init encoder and decoder:
-```kotlin
-val SAMPLE_RATE = Constants.SampleRate._48000()       // samlpe rate of the input audio
-val CHANNELS = Constants.Channels.stereo()            // type of the input audio mono or stereo 
-val APPLICATION = Constants.Application.audio()       // coding mode of the encoder
-var FRAME_SIZE = Constants.FrameSize._120()           // default frame size for 48000Hz
+#### Init
 
-val codec = Opus()                                    // getting Codec instance
-codec.encoderInit(SAMPLE_RATE, CHANNELS, APPLICATION) // init encoder
-codec.decoderInit(SAMPLE_RATE, CHANNELS)              // init decoder
+`encoderInit` / `decoderInit` return `0` on success and `-1` on failure; the specific opus error is written to logcat under the `CodecOpus` tag. Initialise only the half you need.
+
+```kotlin
+val SAMPLE_RATE = Constants.SampleRate._48000()       // sample rate of the input audio
+val CHANNELS    = Constants.Channels.stereo()          // mono() or stereo()
+val APPLICATION = Constants.Application.audio()        // audio(), voip() or lowdelay()
+val FRAME_SIZE  = Constants.FrameSize._960()           // 20 ms at 48000 Hz
+
+val codec = Opus()
+codec.encoderInit(SAMPLE_RATE, CHANNELS, APPLICATION)
+codec.decoderInit(SAMPLE_RATE, CHANNELS)
 ```
 
-#### Setup the encoder:
+Frame size must be a real Opus frame duration (2.5–60 ms) for the sample rate. At 48000 Hz that means 120, 240, 480, 960, 1920 or 2880 samples per channel; at 8000 Hz, 20 through 480.
+
+#### Configure the encoder (optional)
+
 ```kotlin
-/* this step is optional because the encoder can use default values */
-val COMPLEXITY = Constants.Complexity.instance(10)    // encoder's algorithmic complexity 
-val BITRATE = Constants.Bitrate.max()                 // encoder's bitrate
-codec.encoderSetComplexity(COMPLEXITY)                // complexity setup
-codec.encoderSetBitrate(BITRATE)                      // bitrate setup
+codec.encoderSetComplexity(Constants.Complexity.instance(10))
+codec.encoderSetBitrate(Constants.Bitrate.max())       // or .auto() / .instance(bps)
 ```
 
-#### Encoding:
+`Bitrate.max()` tells the encoder to use as much rate as the output buffer allows.
+
+#### Encode
+
 ```kotlin
-val frame = ...                                       // get a chunk of audio from some source as an array of bytes or shorts
-val encoded = codec.encode(frame, FRAME_SIZE)         // encode the audio chunk into Opus
-if (encoded != null) Log.d("Opus", "encoded chunk size: ${encoded.size}")
+val frame = ...                                        // one frame of PCM, ByteArray or ShortArray
+val encoded = codec.encode(frame, FRAME_SIZE)          // null if encoding failed
 ```
 
-#### Decoding:
+#### Decode
+
 ```kotlin
-val decoded = codec.decode(encoded, FRAME_SIZE)       // decode a chunk of audio into PCM
-if (decoded != null) Log.d("Opus", "decoded chunk size: ${decoded.size}")
+val decoded = codec.decode(encoded, FRAME_SIZE)        // null if decoding failed
 ```
 
-#### Releasing resources when the app closes:
+`FRAME_SIZE` here is the **capacity** of the output — it must be at least as large as any packet you might receive, so use the largest frame duration your stream can carry (at most 120 ms: 5760 samples at 48000 Hz, 960 at 8000 Hz).
+
+The third parameter enables FEC reconstruction and defaults to `0`:
+
+```kotlin
+codec.decode(nextPacket, FRAME_SIZE, fec = 1)
+```
+
+Pass `1` **only** when you have detected a lost packet and are feeding the *following* packet to reconstruct it — it does not mean "enable error correction". For normal sequential decoding leave it at `0`.
+
+#### Convert between bytes and shorts
+
+```kotlin
+val shorts: ShortArray? = codec.convert(bytes)
+val bytes:  ByteArray?  = codec.convert(shorts)
+```
+
+#### Release
+
 ```kotlin
 codec.encoderRelease()
 codec.decoderRelease()
 ```
 
+Release when the **stream** ends, not just at app shutdown — each instance holds native memory until then. Releasing one half does not affect the other, and never affects any other instance. Calling `encode`/`decode` after release returns `null` and logs that the codec was not initialised.
+
+## Consuming the AAR
+
+`opus.aar` in the repository root is a compiled build of the `opus` module. Drop it into your project's `libs` folder and declare it:
+
+```groovy
+dependencies {
+    implementation files('libs/opus.aar')
+}
+```
+
+The AAR contains `libopus.so` and `libeasyopus.so` for all four ABIs — eight `.so` in total.
+
+If your app targets API 35+ and is on **AGP 8.5.1+**, keep native libraries **uncompressed** so they get correct 16 KB zipalign. On older AGP, package them compressed instead:
+
+```groovy
+android { packagingOptions { jniLibs { useLegacyPackaging true } } }
+```
+
+The sample `app` module in this repo is on AGP 4.2 and does exactly that.
+
 ## Project structure
-#### Project consists of two modules:
-- **app** - here you can find a sample app that demonsrates ecoding, decoding and converting procedures by capturing an audio from device's mic and play it from a loud speaker. I recommend to check this app using a headphones, otherwise there may be echo in a hight levels of volume.
-- **opus** - here you can find a C++ class that interacts with [libopus 1.6.1](https://opus-codec.org/release/stable/2025/12/15/libopus-1_6.html) and JNI wrapper for interacting with it from Java/Kotlin layer.
+
+- **app** — a sample app demonstrating encoding, decoding and converting by capturing audio from the mic and playing it back through the speaker. Use headphones; otherwise there may be echo at high volume.
+- **opus** — the C++ codec wrapper (`CodecOpusEncoder` / `CodecOpusDecoder`), the JNI layer, and the Kotlin API.
 
 ## Building the native libraries
-
-`libopus` is compiled from upstream source by the normal Gradle build — there are no checked-in binaries:
 
 ```
 ./gradlew :opus:assembleRelease
 ```
 
-This produces `libopus.so` and `libeasyopus.so` for all four ABIs. The **first** configure clones libopus, so it needs network access; later builds reuse the cache in `opus/.deps/` (git-ignored).
+This compiles libopus from source and produces `libopus.so` and `libeasyopus.so` for all four ABIs. The **first** configure clones libopus, so it needs network access; later builds reuse the cache in `opus/.deps/` (git-ignored).
 
-#### Versions
+#### Version
 
-The version is pinned in `opus/src/main/cpp/CMakeLists.txt` — change `OPUS_GIT_TAG` to move it.
+Pinned in `opus/src/main/cpp/CMakeLists.txt` — change `OPUS_GIT_TAG` to move it.
 
 | Library | Version | Build |
 |---|---|---|
 | libopus | `v1.6.1` | upstream CMake, via `FetchContent` |
 
-libopus is built **float** (not fixed-point), with the DNN features (DRED/OSCE) disabled so no model data is needed. A patch in `third_party/patches/` works around an upstream bug that breaks ARM builds when those features are off — see the script for details.
+libopus is built **float** (not fixed-point), with the DNN features (DRED/OSCE) disabled so no model data is needed. A patch in `opus/src/main/cpp/third_party/patches/` works around an upstream bug that breaks ARM builds when those features are off — see the script for details.
 
 To build against a local checkout instead of cloning, set `FETCHCONTENT_SOURCE_DIR_OPUS`.
+
+## 16 KB page size
+
+All shipped `.so` are linked 16 KB page-size aligned, as Google Play requires for apps targeting Android 15 (API 35)+ on 64-bit devices. The flags are applied in `opus/src/main/cpp/CMakeLists.txt` via `CMAKE_SHARED_LINKER_FLAGS`, **before** any subproject is added, so they cover libopus as well as the JNI wrapper.
+
+To verify — check every `.so`, not just `libeasyopus.so`:
+
+```
+llvm-objdump -p libopus.so | grep -A1 LOAD    # every LOAD must show align 2**14
+```
 
 ## libopusenc
 
@@ -158,23 +235,3 @@ target_link_libraries(opusenc PRIVATE Opus::opus m)
 Two defines are easy to miss and both are hard failures: `src/speex_resampler.h` has an `#error` if `RANDOM_PREFIX` is unset, and `OUTSIDE_SPEEX` is what makes `resample.c` use the bundled headers. Do **not** define `HAVE_CONFIG_H` (there is no generated `config.h`), and leave `OP_FIXED_POINT` undefined to match the float libopus build.
 
 Building it is only half the job: nothing in the JNI layer calls libopusenc, so you must also add bindings for the `ope_*` API before it does anything useful.
-
-#### 16 KB page size
-
-All shipped `.so` are linked 16 KB page-size aligned, as Google Play requires for apps targeting Android 15 (API 35)+ on 64-bit devices. To verify:
-
-```
-llvm-objdump -p libopus.so | grep -A1 LOAD    # every LOAD must show align 2**14
-```
-
-Consumers on AGP 8.5.1+ should package the libraries **uncompressed** to get correct 16 KB zipalign. The sample `app` module in this repo is on AGP 4.2 and therefore sets `packagingOptions.jniLibs.useLegacyPackaging true` instead.
-
-#### Compiled library:
-- **opus.aar** - it's a compiled library of **opus** module that mentioned above, it placed in a root directory of the project, you can easily add it to your project using gradle dependencies. First you have to place **opus.aar** in the libs folder of your project and then add to your build.gradle the following:
-````groovy
-dependencies {
-    api fileTree(dir: 'libs', include: '*.jar')       // this line is necessary in order to allow gradle to take opus.aar from "libs" dir
-    api files('libs/opus.aar')                        // dependency for opus.aar library
-    ...                                               // other dependencies
-}
-````
