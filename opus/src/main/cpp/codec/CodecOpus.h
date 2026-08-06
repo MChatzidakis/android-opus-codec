@@ -9,11 +9,16 @@
 #include <vector>
 #include <opus.h>
 
+/**
+ * One Opus encoder, i.e. one stream. init() is called exactly once on a freshly
+ * constructed instance (see easyopus.cpp); to reconfigure, destroy and create another.
+ */
 class CodecOpusEncoder {
 
 private:
-    const char *TAG = "CodecOpus";
-    OpusEncoder *encoder = nullptr;
+    const char *TAG = "OpusEncoder";
+    ::OpusEncoder *encoder = nullptr;
+    int numChannels = 0;
 
 public:
     /** Returns 0 on success, or a negative opus error code. */
@@ -22,25 +27,40 @@ public:
     int setBitrate(int bitrate);
     int setComplexity(int complexity);
 
-    std::vector<uint8_t> encode(uint8_t *bytes, int frameSize);
-    std::vector<short> encode(short *shorts, int length, int frameSize);
+    /**
+     * @param pcm      interleaved 16-bit host-endian PCM
+     * @param pcmBytes bytes readable at @p pcm; must cover frameSize * channels samples
+     * @return the encoded Opus packet, or empty on error
+     */
+    std::vector<uint8_t> encode(const uint8_t *pcm, int pcmBytes, int frameSize);
 
     ~CodecOpusEncoder();
 };
 
+/**
+ * One Opus decoder, i.e. one stream: it carries prediction and packet-loss-concealment
+ * state, so packets must be fed in arrival order. Same init() contract as the encoder.
+ */
 class CodecOpusDecoder {
 
 private:
-    const char *TAG = "CodecOpus";
-    OpusDecoder *decoder = nullptr;
+    const char *TAG = "OpusDecoder";
+    ::OpusDecoder *decoder = nullptr;
     int numChannels = 0;
 
 public:
     /** Returns 0 on success, or a negative opus error code. */
     int init(int sampleRate, int numChannels);
 
-    std::vector<uint8_t> decode(uint8_t *bytes, int length, int frameSize, int fec);
-    std::vector<short> decode(short *shorts, int length, int frameSize, int fec);
+    /**
+     * @param packet    one Opus packet
+     * @param length    bytes in @p packet
+     * @param frameSize output capacity in samples per channel; must be at least as large
+     *                  as the packet's frame, and is the full length generated when
+     *                  @p fec requests concealment
+     * @return interleaved 16-bit PCM, or empty on error
+     */
+    std::vector<int16_t> decode(const uint8_t *packet, int length, int frameSize, int fec);
 
     ~CodecOpusDecoder();
 };

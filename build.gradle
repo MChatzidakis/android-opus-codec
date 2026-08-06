@@ -1,18 +1,17 @@
 // Top-level build file where you can add configuration options common to all sub-projects/modules.
 
 buildscript {
-    ext.kotlin_version = '1.3.61'
+    // These three versions are pinned together by the JDK, not chosen independently:
+    // Gradle runs on Java 17 only from 7.3 onwards, and AGP 4.2 does not run on
+    // Gradle 7 at all, so building with JDK 17 requires all of them to move. See
+    // "Requirements" in the README.
+    ext.kotlin_version = '1.9.24'
     repositories {
         google()
-        mavenCentral()   // jcenter is sunset; kept below only as a fallback
-        jcenter()
-
+        mavenCentral()
     }
     dependencies {
-        // 4.2.0-beta03 ignored the module's ndkVersion and silently downloaded
-        // its own default NDK (21.3) instead. 4.2.2 is the stable release of the
-        // same line and needs no Gradle upgrade.
-        classpath 'com.android.tools.build:gradle:4.2.2'
+        classpath 'com.android.tools.build:gradle:7.4.2'
         classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:$kotlin_version"
 
         // NOTE: Do not place your application dependencies here; they belong
@@ -23,12 +22,10 @@ buildscript {
 allprojects {
     repositories {
         google()
-        mavenCentral()   // jcenter is sunset; kept below only as a fallback
-        jcenter()
-
+        mavenCentral()
     }
 }
 
-task clean(type: Delete) {
+tasks.register('clean', Delete) {
     delete rootProject.buildDir
 }

@@ -12,10 +12,10 @@ This library produces **raw Opus packets**; it does not write `.opus`/`.ogg` fil
 2. Sample rates of 8000, 12000, 16000, 24000 and 48000 Hz
 3. Mono or stereo
 4. All Opus frame sizes, plus `FrameSize._custom(n)`
-5. Input and output as either bytes or shorts, with helpers to convert between them
+5. PCM as either bytes or shorts, with helpers to convert between them
 6. Bitrate and complexity settings
 7. In-band FEC / packet-loss concealment on decode
-8. Independent per-instance encoders and decoders — see [Instances and thread safety](#instances-and-thread-safety)
+8. Separate `OpusEncoder` and `OpusDecoder`, one stream each — see [Instances and thread safety](#instances-and-thread-safety)
 
 ## Requirements
 
@@ -25,30 +25,42 @@ This library produces **raw Opus packets**; it does not write `.opus`/`.ogg` fil
 | ABIs | armeabi-v7a, arm64-v8a, x86, x86_64 |
 | NDK | r27.1 (`27.1.12297006`) |
 | CMake | 3.22.1 (libopus 1.6.x needs ≥ 3.16) |
-| AGP / Gradle | 4.2.2 / 6.7.1 |
-| JDK | **11** — Gradle 6.7.1 does not run on Java 17 |
+| AGP / Gradle | 7.4.2 / 7.6.4 |
+| Kotlin | 1.9.24 |
+| JDK | **17** or 11 — both verified |
+
+The three toolchain versions move together, so none can be bumped alone: Gradle runs on Java 17 only from 7.3 onwards, and AGP 4.2 does not run on Gradle 7 at all. Java 17 on the old Gradle 6.7.1 failed in `compileReleaseJavaWithJavac` with `IllegalAccessError: … jdk.compiler does not export com.sun.tools.javac.code`, which is Gradle predating JDK 17's module encapsulation rather than anything project-specific.
+
+The published bytecode is Java 11 (class file 55) regardless of which JDK runs the build — the two are independent, and consumers on older toolchains are not forced up.
 
 Building also needs network access on the first configure, to clone libopus.
 
 ## Instances and thread safety
 
-Each `Opus` object owns its **own** native encoder and decoder, so instances are fully independent — one stream's state never leaks into another. The encoder and decoder are independent of each other as well, so initialise only the one you need.
+**One instance is one stream.** `OpusEncoder` and `OpusDecoder` are separate classes, each owning exactly one native codec, so the unit of ownership and the unit of state are the same thing.
 
-An Opus encoder/decoder carries per-stream state (prediction, PLC, resampler), which means:
+An Opus codec carries per-stream state (prediction, PLC, resampler), which means:
 
-- **one instance per audio stream** — never share one instance between concurrent streams, or their audio will interleave into each other
-- **do not call the same operation concurrently on one instance** — two threads calling `encode` on the same instance (or two calling `decode`) will corrupt that codec's state. Confine each stream to one thread, or serialise access yourself.
-- **decode packets in arrival order** — a lock gives mutual exclusion, not ordering
+- **one instance per audio stream** — sharing an instance between concurrent streams interleaves their state and garbles all of them. A lock cannot fix this, so these classes do not pretend to be thread-safe.
+- **confine each instance to one thread** — including `close()`, which must be called by the thread that owns the instance
+- **decode packets in arrival order** — mutual exclusion is not ordering
 
-Encoding and decoding on the *same* instance from two different threads **is** safe: they use separate native codecs and share no state. Only same-operation concurrency is a problem.
+Sequential handoff between threads is fine (create on one, encode on another) as long as the handoff establishes a happens-before edge, which `Thread.start`, an executor submit and a coroutine dispatch all do.
 
-> Versions before this one kept a single process-wide codec in the native layer, so every `Opus` object shared one encoder and one decoder no matter how many you created. If you worked around that with a pool or a lock, you no longer need to.
+Two things hold regardless of how you call them, because the native pointer is private and held in an `AtomicLong`:
+
+- `close()` is **idempotent** — calling it twice, or from two threads, destroys the codec at most once
+- calls after `close()` are logged and return `null` rather than dereferencing a dead pointer
+
+What is *not* covered: calling `close()` on one thread while another is inside `encode`/`decode` is a use-after-free. Confining each instance to one thread is what avoids it. Stream discipline is yours; the library only promises that a lifecycle mistake it can see cheaply — a double close, a call after close — does not corrupt the heap.
+
+> Earlier versions had a single `Opus` class holding both an encoder and a decoder handle, and before that a single process-wide codec shared by every instance. If you worked around either with a pool or a lock, you no longer need to.
 
 ## How to use
 
-#### Init
+#### Create
 
-`encoderInit` / `decoderInit` return `0` on success and `-1` on failure; the specific opus error is written to logcat under the `CodecOpus` tag. Initialise only the half you need.
+Constructors throw `IllegalStateException` if libopus rejects the parameters; the specific opus error is written to logcat under the `OpusEncoder` / `OpusDecoder` tag. Create only the direction you need.
 
 ```kotlin
 val SAMPLE_RATE = Constants.SampleRate._48000()       // sample rate of the input audio
@@ -56,9 +68,8 @@ val CHANNELS    = Constants.Channels.stereo()          // mono() or stereo()
 val APPLICATION = Constants.Application.audio()        // audio(), voip() or lowdelay()
 val FRAME_SIZE  = Constants.FrameSize._960()           // 20 ms at 48000 Hz
 
-val codec = Opus()
-codec.encoderInit(SAMPLE_RATE, CHANNELS, APPLICATION)
-codec.decoderInit(SAMPLE_RATE, CHANNELS)
+val encoder = OpusEncoder(SAMPLE_RATE, CHANNELS, APPLICATION)
+val decoder = OpusDecoder(SAMPLE_RATE, CHANNELS)
 ```
 
 Frame size must be a real Opus frame duration (2.5–60 ms) for the sample rate. At 48000 Hz that means 120, 240, 480, 960, 1920 or 2880 samples per channel; at 8000 Hz, 20 through 480.
@@ -66,50 +77,60 @@ Frame size must be a real Opus frame duration (2.5–60 ms) for the sample rate.
 #### Configure the encoder (optional)
 
 ```kotlin
-codec.encoderSetComplexity(Constants.Complexity.instance(10))
-codec.encoderSetBitrate(Constants.Bitrate.max())       // or .auto() / .instance(bps)
+encoder.setComplexity(Constants.Complexity.instance(10))
+encoder.setBitrate(Constants.Bitrate.max())            // or .auto() / .instance(bps)
 ```
-
-`Bitrate.max()` tells the encoder to use as much rate as the output buffer allows.
 
 #### Encode
 
+PCM in, packet out. A packet is **always** a `ByteArray`: it is a byte string of arbitrary length, so it has no representation as 16-bit samples.
+
 ```kotlin
-val frame = ...                                        // one frame of PCM, ByteArray or ShortArray
-val encoded = codec.encode(frame, FRAME_SIZE)          // null if encoding failed
+val packet: ByteArray? = encoder.encode(pcmBytes, FRAME_SIZE)   // ByteArray  of PCM
+val packet: ByteArray? = encoder.encode(pcmShorts, FRAME_SIZE)  // ShortArray of PCM
 ```
+
+`null` means encoding failed. The PCM must hold `frameSize * channels` samples — a shorter buffer is rejected and logged rather than read past its end.
 
 #### Decode
 
+Packet in, PCM out, in whichever layout your sink wants:
+
 ```kotlin
-val decoded = codec.decode(encoded, FRAME_SIZE)        // null if decoding failed
+val pcm: ShortArray? = decoder.decode(packet, FRAME_SIZE)         // for AudioTrack.write(ShortArray)
+val pcm: ByteArray?  = decoder.decodeToBytes(packet, FRAME_SIZE)  // little-endian, for files
 ```
 
-`FRAME_SIZE` here is the **capacity** of the output — it must be at least as large as any packet you might receive, so use the largest frame duration your stream can carry (at most 120 ms: 5760 samples at 48000 Hz, 960 at 8000 Hz).
+`FRAME_SIZE` here is the **capacity** of the output — it must be at least as large as any packet you might receive, so use the largest frame duration your stream can carry (at most 120 ms: 5760 samples at 48000 Hz, 960 at 8000 Hz). It is also how much audio is generated when `fec` asks for concealment, so sizing it far above the real frame adds latency on packet loss.
 
 The third parameter enables FEC reconstruction and defaults to `0`:
 
 ```kotlin
-codec.decode(nextPacket, FRAME_SIZE, fec = 1)
+decoder.decode(nextPacket, FRAME_SIZE, fec = 1)
 ```
 
 Pass `1` **only** when you have detected a lost packet and are feeding the *following* packet to reconstruct it — it does not mean "enable error correction". For normal sequential decoding leave it at `0`.
 
 #### Convert between bytes and shorts
 
-```kotlin
-val shorts: ShortArray? = codec.convert(bytes)
-val bytes:  ByteArray?  = codec.convert(shorts)
-```
-
-#### Release
+Only needed when a source and a sink disagree about PCM layout — the codec accepts and returns both. Never apply these to an encoded packet.
 
 ```kotlin
-codec.encoderRelease()
-codec.decoderRelease()
+val shorts: ShortArray? = OpusPcm.toShorts(bytes)
+val bytes:  ByteArray?  = OpusPcm.toBytes(shorts)
 ```
 
-Release when the **stream** ends, not just at app shutdown — each instance holds native memory until then. Releasing one half does not affect the other, and never affects any other instance. Calling `encode`/`decode` after release returns `null` and logs that the codec was not initialised.
+#### Close
+
+Both classes are `Closeable`, so prefer `use { }`:
+
+```kotlin
+OpusEncoder(SAMPLE_RATE, CHANNELS, APPLICATION).use { encoder ->
+    // one recording session
+}
+```
+
+Close when the **stream** ends, not just at app shutdown: an instance holds native memory that the garbage collector cannot see or reclaim, so a dropped instance leaks until the process dies.
 
 ## Consuming the AAR
 
@@ -121,7 +142,7 @@ dependencies {
 }
 ```
 
-The AAR contains `libopus.so` and `libeasyopus.so` for all four ABIs — eight `.so` in total.
+The AAR contains one library per ABI — `libeasyopus.so`, four in total. libopus is linked **statically** into it, so there is no `libopus.so` to collide with a `libopus.so` from another dependency, and no `opus_*` symbol is exported into the app's global namespace for something else to bind to by accident.
 
 If your app targets API 35+ and is on **AGP 8.5.1+**, keep native libraries **uncompressed** so they get correct 16 KB zipalign. On older AGP, package them compressed instead:
 
@@ -129,7 +150,7 @@ If your app targets API 35+ and is on **AGP 8.5.1+**, keep native libraries **un
 android { packagingOptions { jniLibs { useLegacyPackaging true } } }
 ```
 
-The sample `app` module in this repo is on AGP 4.2 and does exactly that.
+The sample `app` module in this repo is on AGP 7.4 and does exactly that.
 
 ## Project structure
 
@@ -142,7 +163,7 @@ The sample `app` module in this repo is on AGP 4.2 and does exactly that.
 ./gradlew :opus:assembleRelease
 ```
 
-This compiles libopus from source and produces `libopus.so` and `libeasyopus.so` for all four ABIs. The **first** configure clones libopus, so it needs network access; later builds reuse the cache in `opus/.deps/` (git-ignored).
+This compiles libopus from source and links it into `libeasyopus.so` for all four ABIs. The **first** configure clones libopus, so it needs network access; the clone is then cached per ABI under `opus/.cxx/` (git-ignored) and reused by incremental builds, so only `clean` pays for it again.
 
 #### Version
 
@@ -158,13 +179,15 @@ To build against a local checkout instead of cloning, set `FETCHCONTENT_SOURCE_D
 
 ## 16 KB page size
 
-All shipped `.so` are linked 16 KB page-size aligned, as Google Play requires for apps targeting Android 15 (API 35)+ on 64-bit devices. The flags are applied in `opus/src/main/cpp/CMakeLists.txt` via `CMAKE_SHARED_LINKER_FLAGS`, **before** any subproject is added, so they cover libopus as well as the JNI wrapper.
+All shipped `.so` are linked 16 KB page-size aligned, as Google Play requires for apps targeting Android 15 (API 35)+ on 64-bit devices. The flags are applied in `opus/src/main/cpp/CMakeLists.txt` via `CMAKE_SHARED_LINKER_FLAGS`.
 
-To verify — check every `.so`, not just `libeasyopus.so`:
+To verify:
 
 ```
-llvm-objdump -p libopus.so | grep -A1 LOAD    # every LOAD must show align 2**14
+llvm-objdump -p libeasyopus.so | grep -A1 LOAD    # every LOAD must show align 2**14
 ```
+
+Since libopus is linked statically there is only one shared object per ABI to check. Keep the flags on `CMAKE_SHARED_LINKER_FLAGS` rather than moving them to `target_link_options(easyopus)`: if libopus is ever switched back to a shared library, target-scoped flags would leave `libopus.so` unaligned.
 
 ## libopusenc
 

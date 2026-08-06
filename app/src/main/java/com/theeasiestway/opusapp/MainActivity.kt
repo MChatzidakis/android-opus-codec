@@ -8,7 +8,9 @@ import android.view.View
 import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
 import com.theeasiestway.opus.Constants
-import com.theeasiestway.opus.Opus
+import com.theeasiestway.opus.OpusDecoder
+import com.theeasiestway.opus.OpusEncoder
+import com.theeasiestway.opus.OpusPcm
 import com.theeasiestway.opusapp.mic.ControllerAudio
 
 //
@@ -32,7 +34,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var vStereo: RadioButton
     private lateinit var vConvert: CheckBox
 
-    private val codec = Opus()
     private val APPLICATION = Constants.Application.audio()
     private var CHUNK_SIZE = 0
     private lateinit var SAMPLE_RATE: Constants.SampleRate
@@ -140,18 +141,23 @@ class MainActivity : AppCompatActivity() {
         val handleShorts = vShorts.isChecked
         recalculateCodecValues()
 
-        codec.encoderInit(SAMPLE_RATE, CHANNELS, APPLICATION)
-        codec.decoderInit(SAMPLE_RATE, CHANNELS)
+        // One encoder and one decoder per loop, owned by the loop thread and closed by it.
+        // Nothing is shared with a previous loop, so restarting cannot release a codec that
+        // an earlier thread is still using.
+        val encoder = OpusEncoder(SAMPLE_RATE, CHANNELS, APPLICATION)
+        val decoder = OpusDecoder(SAMPLE_RATE, CHANNELS)
 
         ControllerAudio.initRecorder(SAMPLE_RATE.v, CHUNK_SIZE, CHANNELS.v == 1)
         ControllerAudio.initTrack(SAMPLE_RATE.v, CHANNELS.v == 1)
         ControllerAudio.startRecord()
         runLoop = true
         Thread {
-            while (runLoop) { if (handleShorts) handleShorts() else handleBytes() }
-            if (!runLoop) {
-                codec.encoderRelease()
-                codec.decoderRelease()
+            encoder.use { enc ->
+                decoder.use { dec ->
+                    while (runLoop) {
+                        if (handleShorts) handleShorts(enc, dec) else handleBytes(enc, dec)
+                    }
+                }
             }
         }.start()
     }
@@ -160,30 +166,33 @@ class MainActivity : AppCompatActivity() {
         runLoop = false
     }
 
-    private fun handleShorts() {
+    // PCM in and out as shorts. An encoded packet is always bytes -- it is a byte string of
+    // arbitrary length, so it has no representation as 16-bit samples.
+    private fun handleShorts(encoder: OpusEncoder, decoder: OpusDecoder) {
         val frame = ControllerAudio.getFrameShort() ?: return
-        val encoded = codec.encode(frame, FRAME_SIZE_SHORT) ?: return
-        Log.d(TAG, "encoded: ${frame.size} shorts of ${if (CHANNELS.v == 1) "MONO" else "STEREO"} audio into ${encoded.size} shorts")
-        val decoded = codec.decode(encoded, FRAME_SIZE_SHORT) ?: return
+        val packet = encoder.encode(frame, FRAME_SIZE_SHORT) ?: return
+        Log.d(TAG, "encoded: ${frame.size} shorts of ${if (CHANNELS.v == 1) "MONO" else "STEREO"} audio into ${packet.size} bytes")
+        val decoded = decoder.decode(packet, FRAME_SIZE_SHORT) ?: return
         Log.d(TAG, "decoded: ${decoded.size} shorts")
 
         if (needToConvert) {
-            val converted = codec.convert(decoded) ?: return
+            val converted = OpusPcm.toBytes(decoded) ?: return
             Log.d(TAG, "converted: ${decoded.size} shorts into ${converted.size} bytes")
             ControllerAudio.write(converted)
         } else ControllerAudio.write(decoded)
         Log.d(TAG, "===========================================")
     }
 
-    private fun handleBytes() {
+    // PCM in and out as little-endian bytes.
+    private fun handleBytes(encoder: OpusEncoder, decoder: OpusDecoder) {
         val frame = ControllerAudio.getFrame() ?: return
-        val encoded = codec.encode(frame, FRAME_SIZE_BYTE) ?: return
-        Log.d(TAG, "encoded: ${frame.size} bytes of ${if (CHANNELS.v == 1) "MONO" else "STEREO"} audio into ${encoded.size} bytes")
-        val decoded = codec.decode(encoded, FRAME_SIZE_BYTE) ?: return
+        val packet = encoder.encode(frame, FRAME_SIZE_BYTE) ?: return
+        Log.d(TAG, "encoded: ${frame.size} bytes of ${if (CHANNELS.v == 1) "MONO" else "STEREO"} audio into ${packet.size} bytes")
+        val decoded = decoder.decodeToBytes(packet, FRAME_SIZE_BYTE) ?: return
         Log.d(TAG, "decoded: ${decoded.size} bytes")
 
         if (needToConvert) {
-            val converted = codec.convert(decoded) ?: return
+            val converted = OpusPcm.toShorts(decoded) ?: return
             Log.d(TAG, "converted: ${decoded.size} bytes into ${converted.size} shorts")
             ControllerAudio.write(converted)
         } else ControllerAudio.write(decoded)
